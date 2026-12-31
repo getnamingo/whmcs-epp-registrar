@@ -182,9 +182,15 @@ does not qualify as DNS.PT full verification.
    `YYYY-MM-DD` with the actual UTC date when all required checks were completed.
    Never approve on email verification alone. Do not copy a fingerprint from
    another contact or operation without checking the actual data.
-4. Retry the original operation. The module sends `validated=true` and the
+4. Retry the original operation. If another contact role shares the same WHMCS
+   identity but has a different payload, verify it and mark it validated using
+   its own method from the error. The existing manual validation audit log
+   preserves earlier matching approvals for that identity, so retrying does
+   not require approving each role again. Use the manual **Validate** action,
+   not just an audit note. The module sends `validated=true` and each payload's
    recorded verification date (UTC midnight) through the existing PT EPP
-   extension.
+   extension. A logged unvalidation, token reset or ordinary validation ends
+   the previous approval history.
 
 The approval expires after three years and is bound to the contact name,
 organisation, address, email, telephone and VAT value in the EPP payload.
