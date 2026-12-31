@@ -3331,13 +3331,49 @@ function epp_ptAttestation(array $contact, array $validation): array
     unset($data['lastname']);
     $hash = hash('sha256', json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
     $method = (string) ($validation['validation_method'] ?? '');
+    $pattern = '/\Apt_full_verified:(\d{4}-\d{2}-\d{2}):([a-f0-9]{64})\z/';
+    $methods = [$method];
+
+    // The WHMCS validation addon stores one row per account/contact, but
+    // appends an audit entry for each manual approval. Distinct role payloads
+    // sharing that identity must not overwrite one another's attestations.
+    // Only consult history when the current method is a PT approval, and
+    // never cross a revocation, token reset or ordinary validation.
+    if (preg_match($pattern, $method)) {
+        $currentLogged = false;
+        foreach (array_reverse(preg_split('/\R/', (string) ($validation['validation_log'] ?? ''))) as $line) {
+            // Notes can contain arbitrary text; only interpret the action and method.
+            $entry = explode(' | Note: ', $line, 2)[0];
+            if (str_starts_with($entry, 'Validated by email token on ')) {
+                break;
+            }
+            if (!preg_match('/\A\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (Validated manually|Marked as unvalidated|Generated validation token) by .+? using method: (.+)\z/', $entry, $logged)) {
+                continue;
+            }
+            if ($logged[1] !== 'Validated manually' || !preg_match($pattern, $logged[2])) {
+                break;
+            }
+            // Do not recover older approvals unless the current method is
+            // backed by the most recent manual validation event.
+            if (!$currentLogged && $logged[2] !== $method) {
+                break;
+            }
+            $currentLogged = true;
+            $methods[] = $logged[2];
+        }
+    }
+
     $date = null;
-    if (preg_match('/\Apt_full_verified:(\d{4}-\d{2}-\d{2}):([a-f0-9]{64})\z/', $method, $match)
-        && hash_equals($hash, $match[2])) {
+    foreach ($methods as $candidate) {
+        if (!preg_match($pattern, $candidate, $match) || !hash_equals($hash, $match[2])) {
+            continue;
+        }
         $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $match[1], new \DateTimeZone('UTC'));
         if ($parsed !== false && $parsed->format('Y-m-d') === $match[1]) {
             $date = $parsed;
         }
+        // The latest explicit approval for this exact payload is authoritative.
+        break;
     }
 
     $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
