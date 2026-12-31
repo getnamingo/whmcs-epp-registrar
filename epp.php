@@ -679,7 +679,7 @@ function epp_RegisterDomain(array $params = [])
                 logModuleCall('epp', 'precheck', 'Required module is not active', ['missing_module' => 'namingo_registrar'], '');
             } else {
                 $contactIds = epp_insertContacts($params, $contacts);
-                epp_insertDomain($params, $contactIds);
+                epp_insertDomain($params, $contactIds, epp_registryDates($domainCreateClaims ?? $domainCreate));
             }
         }
 
@@ -715,6 +715,18 @@ function epp_RenewDomain(array $params = [])
 
         if (isset($domainRenew['error'])) {
             throw new \Exception($domainRenew['error']);
+        }
+
+        if (!empty($params['gtld']) && (int)($domainRenew['code'] ?? 0) === 1000) {
+            // A local write failure must not cause WHMCS to retry a paid renewal.
+            try {
+                $dates = epp_registryDates($domainRenew);
+                $dates['renewedDate'] = gmdate('Y-m-d H:i:s');
+                $dates['lastupdate'] ??= $dates['renewedDate'];
+                Capsule::table('namingo_domain')->where('name', $domain)->update($dates);
+            } catch (\Throwable $e) {
+                error_log("EPP renewal succeeded for {$domain}, but Namingo dates could not be saved. Run domain sync.");
+            }
         }
 
         if (!empty($params['debug_log'])) {
@@ -925,7 +937,7 @@ function epp_GetDomainInformation(array $params = [])
                 'ns3' => $nameservers['ns3'] ?? null,
                 'ns4' => $nameservers['ns4'] ?? null,
                 'ns5' => $nameservers['ns5'] ?? null,
-            ]);
+            ] + epp_registryDates($info));
         }
 
         // Transfer lock (clientTransferProhibited => locked)
@@ -2750,7 +2762,11 @@ function epp_TransferSync(array $params = [])
                             $contactIds = epp_insertContacts($params, $contacts);
                         }
 
-                        epp_insertDomain($params, $contactIds);
+                        $dates = epp_registryDates($info) + epp_registryDates([
+                            'exDate' => $expDate,
+                            'trDate' => $domainTransfer['acDate'] ?? null,
+                        ]);
+                        epp_insertDomain($params, $contactIds, $dates);
                     }
                 }
             break;
@@ -2803,9 +2819,14 @@ function epp_Sync(array $params = [])
             logModuleCall('epp', 'Sync', ['domain' => $domain, 'step' => 'domainInfo'], $info);
         }
 
-        $expDate = (string)($info['exDate'] ?? '');
-        $timestamp = !empty($expDate) ? strtotime(substr((string)$expDate, 0, 19)) : false;
-        $roid = (string)($info['roid'] ?? '');
+        if (!empty($params['gtld'])) {
+            $dates = epp_registryDates($info);
+            $expDate = $dates['exdate'] ?? '';
+            $timestamp = $expDate !== '' ? strtotime($expDate . ' UTC') : false;
+        } else {
+            $expDate = (string)($info['exDate'] ?? '');
+            $timestamp = !empty($expDate) ? strtotime(substr((string)$expDate, 0, 19)) : false;
+        }
 
         if ($timestamp === false) {
             return array(
@@ -2816,14 +2837,10 @@ function epp_Sync(array $params = [])
         $expDate = preg_replace("/^(\d+\-\d+\-\d+)\D.*$/", "$1", $expDate);
 
         if (!empty($params['gtld'])) {
-            $formattedExpDate = date('Y-m-d H:i:s.000', $timestamp);
-
-            Capsule::table('namingo_domain')
-                ->where('name', $domain)
-                ->update([
-                    'exdate' => $formattedExpDate,
-                    'registry_domain_id' => $roid
-                ]);
+            if (!empty($info['roid'])) {
+                $dates['registry_domain_id'] = $info['roid'];
+            }
+            Capsule::table('namingo_domain')->where('name', $domain)->update($dates);
         }
 
         $isExpired = $timestamp !== null && $timestamp < time();
@@ -2936,9 +2953,31 @@ function epp_insertContacts($params, $contacts) {
     return $contactIds;
 }
 
-function epp_insertDomain($params, $contactIds) {
-    $crdate = date('Y-m-d H:i:s.u');
-    $exdate = date('Y-m-d H:i:s.u', strtotime("+{$params['regperiod']} years"));
+// Only write valid registry timestamps. Missing fields must leave existing values intact.
+function epp_registryDates(array $response): array
+{
+    $utc = new \DateTimeZone('UTC');
+    $dates = [];
+    $fields = ['crDate' => 'crdate', 'exDate' => 'exdate', 'upDate' => 'lastupdate', 'trDate' => 'trdate'];
+    $pattern = '/^[1-9]\d{3}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/D';
+    foreach ($fields as $key => $column) {
+        $value = $response[$key] ?? null;
+        if (!is_string($value) || !preg_match($pattern, $value)) {
+            continue;
+        }
+        try {
+            $date = new \DateTimeImmutable($value, $utc);
+            if (empty(\DateTimeImmutable::getLastErrors()['warning_count'])) {
+                $dates[$column] = $date->setTimezone($utc)->format('Y-m-d H:i:s.v');
+            }
+        } catch (\Exception $e) {
+            // Ignore invalid optional dates returned by the registry.
+        }
+    }
+    return $dates;
+}
+
+function epp_insertDomain($params, $contactIds, array $dates = []) {
     $domain = $params['sld'] . '.' . ltrim($params['tld'], '.');
     $domain = function_exists('idn_to_ascii')
         ? (idn_to_ascii($domain, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46) ?: $domain)
@@ -2947,16 +2986,21 @@ function epp_insertDomain($params, $contactIds) {
     $domainId = Capsule::table('namingo_domain')->where('name', $domain)->value('id');
 
     if ($domainId) {
+        if ($dates) {
+            Capsule::table('namingo_domain')->where('id', $domainId)->update($dates);
+        }
         return $domainId;
     }
 
-    $domainId = Capsule::table('namingo_domain')->insertGetId([
+    // Both dates are mandatory on insert, even if the registry omitted them.
+    $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+    $dates['crdate'] ??= $now->format('Y-m-d H:i:s.v');
+    $dates['exdate'] ??= $now->modify('+' . (int)($params['regperiod'] ?? 1) . ' years')->format('Y-m-d H:i:s.v');
+    $domainId = Capsule::table('namingo_domain')->insertGetId($dates + [
         'name' => $domain,
         'registry_domain_id' => '',
         'clid' => 1,
         'crid' => 1,
-        'crdate' => $crdate,
-        'exdate' => $exdate,
         'registrant' => $contactIds[0] ?? null,
         'admin' => $contactIds[1] ?? null,
         'tech' => $contactIds[2] ?? null,
