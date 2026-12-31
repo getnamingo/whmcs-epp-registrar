@@ -165,6 +165,46 @@ bash <(wget -qO- https://namingo.org/install-whmcs-epp.sh) namingo /var/www/whmc
 
 If the steps above don’t resolve your issue, refer to the WHMCS logs or enable `Display Errors` in the WHMCS Admin under `Utilities > System > General Settings > Other` to identify the specific problem.
 
+## .PT contact validation (PT profile)
+
+Use the full contact data set (not Min Data Set). A normal email confirmation
+does not qualify as DNS.PT full verification.
+
+1. Attempt the registration or contact update. If full verification is missing
+   or stale, the module stops the contact command and returns the required
+   verification-method fingerprint in the error.
+2. In the existing Namingo contact-validation admin interface, select the exact
+   domain owner/order contact. Independently verify the identity and registrant data,
+   control of the email address, and telephone using a DNS.PT-accepted
+   verification process. Record evidence/reference in the existing audit note.
+3. Mark the contact validated manually, using the method shown in the error:
+   `pt_full_verified:YYYY-MM-DD:<64-character fingerprint>`. Replace
+   `YYYY-MM-DD` with the actual UTC date when all required checks were completed.
+   Never approve on email verification alone. Do not copy a fingerprint from
+   another contact or operation without checking the actual data.
+4. Retry the original operation. If another contact role shares the same WHMCS
+   identity but has a different payload, verify it and mark it validated using
+   its own method from the error. The existing manual validation audit log
+   preserves earlier matching approvals for that identity, so retrying does
+   not require approving each role again. Use the manual **Validate** action,
+   not just an audit note. The module sends `validated=true` and each payload's
+   recorded verification date (UTC midnight) through the existing PT EPP
+   extension. A logged unvalidation, token reset or ordinary validation ends
+   the previous approval history.
+
+The approval expires after three years and is bound to the contact name,
+organisation, address, email, telephone and VAT value in the EPP payload.
+Changes require a fresh approval. For updates, the current registry VAT must
+be available from contact info because PT contact updates do not send a new VAT.
+The proof itself remains in the operator's verification records; this module
+does not send SMS, collect documents, or perform ownership transfers. Ordinary
+registrar transfers do not submit new contact data and continue to rely on the
+existing registry transfer workflow. Confirm the procedure in DNS.PT OT&E
+before production use.
+
+No database migration, new configuration key, or EPP client changes are needed.
+Other registry profiles are unaffected.
+
 ## Support
 
 Your feedback and inquiries are invaluable to Namingo's evolutionary journey. If you need support, have questions, or want to contribute your thoughts:

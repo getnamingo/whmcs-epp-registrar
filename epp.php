@@ -261,6 +261,9 @@ function epp_getConfigArray(array $params = [])
 
 function epp_RegisterDomain(array $params = [])
 {
+    if (($params['registry_profile'] ?? 'generic') === 'PT' && epp_isMinDataSet($params)) {
+        return ['error' => 'PT registrations require the full contact data set.'];
+    }
     $return = [];
     try {
         $epp = epp_client($params);
@@ -341,14 +344,6 @@ function epp_RegisterDomain(array $params = [])
 
             $profile = $params['registry_profile'] ?? 'generic';
 
-            $ptValidation = null;
-            if ($profile === 'PT') {
-                $ptValidation = epp_getPtValidation(
-                    (string) ($params['email'] ?? ''),
-                    $params
-                );
-            }
-
             $contactTypes = $contactTypeMap[$profile]
                 ?? $contactTypeMap['generic'];
 
@@ -365,7 +360,7 @@ function epp_RegisterDomain(array $params = [])
 
                 $authInfoPw = epp_random_auth_pw();
 
-                $contactCreate = $epp->contactCreate([
+                $contactParams = [
                     'id'              => $id,
                     'type'            => $contactPostalType,
                     'firstname'       => $params['firstname'] ?? '',
@@ -400,9 +395,13 @@ function epp_RegisterDomain(array $params = [])
                         : (($profile === 'HR') ? ($params['additionalfields']['NIN Type'] ?? null) : null),
                     // PT-only extras
                     'vat' => ($profile === 'PT') ? ($params['additionalfields']['VAT'] ?? null) : null,
-                    'validated' => ($profile === 'PT') ? $ptValidation['validated'] : null,
-                    'validatedDate' => ($profile === 'PT') ? $ptValidation['validatedDate']    : null,
-                ]);
+                    'validated' => null,
+                    'validatedDate' => null,
+                ];
+                if ($profile === 'PT') {
+                    $contactParams = array_replace($contactParams, epp_getPtValidation($contactParams, $params, 'registrant'));
+                }
+                $contactCreate = $epp->contactCreate($contactParams);
 
                 if (!empty($contactCreate['error'])) {
                     throw new \Exception((string)$contactCreate['error']);
@@ -1676,6 +1675,9 @@ function epp_GetContactDetails(array $params = [])
 
 function epp_SaveContactDetails(array $params = [])
 {
+    if (($params['registry_profile'] ?? 'generic') === 'PT' && epp_isMinDataSet($params)) {
+        return ['error' => 'PT contact updates require the full contact data set.'];
+    }
     if (epp_isMinDataSet($params)) {
         return epp_SaveRegistrantContactToDb($params);
     }
@@ -1760,15 +1762,7 @@ function epp_SaveContactDetails(array $params = [])
             $pc = ($a['Postal Code'] ? $a['Postal Code'] : $a['Postcode']);
             $cc = ($a['Country Code'] ? $a['Country Code'] : $a['Country']);
 
-            $ptValidation = null;
-            if ($profile === 'PT') {
-                $ptValidation = epp_getPtValidation(
-                    (string) ($a['Email'] ?? ''),
-                    $params
-                );
-            }
-
-            $contactUpdate = $epp->contactUpdate([
+            $contactParams = [
                 'id'               => $id,
                 'type'             => $contactPostalType,
                 'firstname'        => $firstName,
@@ -1783,9 +1777,19 @@ function epp_SaveContactDetails(array $params = [])
                 'country'          => $cc,
                 'fullphonenumber'  => $a['Phone'],
                 'email'            => $a['Email'],
-                'validated'        => ($profile === 'PT') ? $ptValidation['validated'] : null,
-                'validatedDate'    => ($profile === 'PT') ? $ptValidation['validatedDate'] : null,
-            ]);
+                'validated'        => null,
+                'validatedDate'    => null,
+            ];
+            if ($profile === 'PT') {
+                // PT contact:update does not change VAT; bind the approval to the existing registry value.
+                $registryContact = $epp->contactInfo(['contact' => $id]);
+                if (!empty($registryContact['error']) || !isset($registryContact['vat'])) {
+                    throw new \RuntimeException('Cannot verify the existing PT contact VAT.');
+                }
+                $contactParams['vat'] = $registryContact['vat'];
+                $contactParams = array_replace($contactParams, epp_getPtValidation($contactParams, $params, $type));
+            }
+            $contactUpdate = $epp->contactUpdate($contactParams);
 
             if (isset($contactUpdate['error'])) {
                 throw new \Exception((string)$contactUpdate['error']);
@@ -3226,7 +3230,7 @@ function epp_random_auth_pw(int $len = 16): string {
     return $result;
 }
 
-function epp_getPtValidation(string $email, array $params = []): array
+function epp_getPtValidation(array $contact, array $params, string $role): array
 {
     $moduleActive = Capsule::table('tbladdonmodules')
         ->whereIn('module', [
@@ -3242,18 +3246,13 @@ function epp_getPtValidation(string $email, array $params = []): array
         );
     }
 
-    $email = trim($email);
+    $email = trim((string) ($contact['email'] ?? ''));
+    $ownerId = (int) ($params['userid'] ?? 0);
+    $domainId = (int) ($params['domainid'] ?? 0);
+    $contactId = null;
 
-    $clientId = 0;
-    $contactId = 0;
-    $ownerId = (int)($params['userid'] ?? 0);
-
-    /*
-     * Prefer the exact contact selected on the domain's original order.
-     * This avoids ambiguity when two contacts use the same email address.
-     */
-    $domainId = (int)($params['domainid'] ?? 0);
-
+    // A known domain/order determines the registrant identity. Never fall
+    // back to a different customer or to a different selected order contact.
     if ($domainId > 0) {
         $identity = Capsule::table('tbldomains as td')
             ->join('tblclients as tc', 'tc.id', '=', 'td.userid')
@@ -3265,95 +3264,133 @@ function epp_getPtValidation(string $email, array $params = []): array
             ->where('td.id', $domainId)
             ->select([
                 'td.userid as client_id',
-                Capsule::raw('CASE WHEN tct.id IS NOT NULL THEN tct.id ELSE 0 END AS contact_id'),
+                'o.contactid as order_contact_id',
+                'o.userid as order_owner_id',
+                'tct.id as resolved_contact_id',
                 Capsule::raw('CASE WHEN tct.id IS NOT NULL THEN tct.email ELSE tc.email END AS email'),
             ])
             ->first();
 
-        if ($identity) {
-            $ownerId = (int)$identity->client_id;
+        if (!$identity || ($ownerId > 0 && $ownerId !== (int) $identity->client_id)
+            || ($identity->order_owner_id !== null && (int) $identity->order_owner_id !== (int) $identity->client_id)
+            || ((int) $identity->order_contact_id > 0 && !(int) $identity->resolved_contact_id)) {
+            throw new \RuntimeException('Cannot resolve the PT domain/order contact identity.');
+        }
+        $ownerId = (int) $identity->client_id;
 
-            if (strcasecmp(trim((string)$identity->email), $email) === 0) {
-                $clientId = (int)$identity->client_id;
-                $contactId = (int)$identity->contact_id;
-            }
+        if (strcasecmp(trim((string) $identity->email), $email) === 0) {
+            $contactId = (int) $identity->resolved_contact_id;
+        } elseif ($role === 'registrant') {
+            throw new \RuntimeException('PT registrant email does not match the selected order contact.');
         }
     }
 
-    /*
-     * Fallback for calls where the domain/order cannot be resolved, and
-     * for contact updates where the supplied email may have changed.
-     */
-    if ($clientId <= 0 && $ownerId > 0) {
-        $clientEmail = Capsule::table('tblclients')
-            ->where('id', $ownerId)
-            ->value('email');
+    if ($ownerId <= 0) {
+        throw new \RuntimeException('Cannot identify the WHMCS owner for the PT contact.');
+    }
 
-        if (
-            $clientEmail !== null
-            && strcasecmp(trim((string)$clientEmail), $email) === 0
-        ) {
-            $clientId = $ownerId;
-            $contactId = 0;
-        } else {
-            $secondaryContactId = Capsule::table('tblcontacts')
-                ->where('userid', $ownerId)
-                ->where('email', $email)
-                ->value('id');
-
-            if ($secondaryContactId) {
-                $clientId = $ownerId;
-                $contactId = (int)$secondaryContactId;
-            }
+    // Without an exact order identity (or for other contact roles), accept
+    // only a unique matching account/contact within this owner.
+    if ($contactId === null) {
+        $matches = [];
+        $clientEmail = Capsule::table('tblclients')->where('id', $ownerId)->value('email');
+        if ($clientEmail !== null && strcasecmp(trim((string) $clientEmail), $email) === 0) {
+            $matches[] = 0;
         }
-    }
-
-    /*
-     * Last compatibility fallback for older/manual calls where WHMCS
-     * did not supply userid/domainid.
-     */
-    if ($clientId <= 0) {
-        $clientId = (int)Capsule::table('tblclients')
-            ->where('email', $email)
-            ->value('id');
-    }
-
-    if ($clientId <= 0) {
-        $contact = Capsule::table('tblcontacts')
-            ->where('email', $email)
-            ->select('id', 'userid')
-            ->first();
-
-        if ($contact) {
-            $clientId = (int)$contact->userid;
-            $contactId = (int)$contact->id;
+        foreach (Capsule::table('tblcontacts')->where('userid', $ownerId)
+            ->where('email', $email)->limit(2)->get(['id']) as $row) {
+            $matches[] = (int) $row->id;
         }
-    }
-
-    if (!$clientId) {
-        throw new \RuntimeException(
-            'No WHMCS client or contact was found for the PT contact email.'
-        );
+        if (count($matches) !== 1) {
+            throw new \RuntimeException('Cannot identify a unique WHMCS contact for the PT email.');
+        }
+        $contactId = $matches[0];
     }
 
     $validation = Capsule::table('namingo_contact_validation')
-        ->where('client_id', $clientId)
+        ->where('client_id', $ownerId)
         ->where('contact_id', $contactId)
         ->orderByDesc('validation_checked_at')
         ->first();
 
-    if (!$validation) {
+    return epp_ptAttestation($contact, (array) $validation);
+}
+
+function epp_ptAttestation(array $contact, array $validation): array
+{
+    // The date is part of the manual approval, not validation_checked_at:
+    // generic email workflows can refresh the latter independently.
+    $fields = ['type', 'firstname', 'lastname', 'companyname', 'address1', 'address2',
+        'address3', 'city', 'state', 'postcode', 'country', 'fullphonenumber', 'email', 'vat'];
+    $data = [];
+    foreach ($fields as $field) {
+        $data[$field] = (string) ($contact[$field] ?? '');
+    }
+    // Use the full name as transmitted by the EPP contact command.
+    $data['firstname'] .= ' ' . $data['lastname'];
+    unset($data['lastname']);
+    $hash = hash('sha256', json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+    $method = (string) ($validation['validation_method'] ?? '');
+    $pattern = '/\Apt_full_verified:(\d{4}-\d{2}-\d{2}):([a-f0-9]{64})\z/';
+    $methods = [$method];
+
+    // The WHMCS validation addon stores one row per account/contact, but
+    // appends an audit entry for each manual approval. Distinct role payloads
+    // sharing that identity must not overwrite one another's attestations.
+    // Only consult history when the current method is a PT approval, and
+    // never cross a revocation, token reset or ordinary validation.
+    if (preg_match($pattern, $method)) {
+        $currentLogged = false;
+        foreach (array_reverse(preg_split('/\R/', (string) ($validation['validation_log'] ?? ''))) as $line) {
+            // Notes can contain arbitrary text; only interpret the action and method.
+            $entry = explode(' | Note: ', $line, 2)[0];
+            if (str_starts_with($entry, 'Validated by email token on ')) {
+                break;
+            }
+            if (!preg_match('/\A\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] (Validated manually|Marked as unvalidated|Generated validation token) by .+? using method: (.+)\z/', $entry, $logged)) {
+                continue;
+            }
+            if ($logged[1] !== 'Validated manually' || !preg_match($pattern, $logged[2])) {
+                break;
+            }
+            // Do not recover older approvals unless the current method is
+            // backed by the most recent manual validation event.
+            if (!$currentLogged && $logged[2] !== $method) {
+                break;
+            }
+            $currentLogged = true;
+            $methods[] = $logged[2];
+        }
+    }
+
+    $date = null;
+    foreach ($methods as $candidate) {
+        if (!preg_match($pattern, $candidate, $match) || !hash_equals($hash, $match[2])) {
+            continue;
+        }
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $match[1], new \DateTimeZone('UTC'));
+        if ($parsed !== false && $parsed->format('Y-m-d') === $match[1]) {
+            $date = $parsed;
+        }
+        // The latest explicit approval for this exact payload is authoritative.
+        break;
+    }
+
+    $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+    if ((int) ($validation['is_validated'] ?? 0) !== 1
+        || !filter_var($data['email'], FILTER_VALIDATE_EMAIL)
+        || trim($data['fullphonenumber']) === ''
+        || $date === null || $date > $now || $date->modify('+3 years') <= $now) {
         throw new \RuntimeException(
-            'No contact-validation record was found for this WHMCS contact.'
+            'PT contact requires current full manual verification. After checking identity, '
+            . 'contact data, email and telephone, record method pt_full_verified:YYYY-MM-DD:' . $hash
+            . ' (actual UTC verification date).'
         );
     }
 
     return [
-        'validated' => (int) $validation->is_validated === 1
-            ? 'true'
-            : 'false',
-
-        'validatedDate' => str_replace(' ', 'T', (string) $validation->validation_checked_at) . 'Z',
+        'validated' => 'true',
+        'validatedDate' => $date->format('Y-m-d\TH:i:s\Z'),
     ];
 }
 
