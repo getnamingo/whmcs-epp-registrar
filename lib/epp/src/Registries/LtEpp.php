@@ -3,9 +3,11 @@
 /*
  * Namingo EPP Client
  *
- * Copyright (c) 2023-2026 Taras Kondratyuk
- * Copyright (c) 2025-2026 Namingo contributors
- * Copyright (c) 2026 Terbora Ltd.
+ * Copyright (c) 2023-2027 Association NAMINGO
+ * Copyright (c) 2025-2027 Namingo contributors
+ *
+ * Originally developed by Taras Kondratyuk,
+ * with contributions from Terbora Ltd.
  *
  * Based in part on xpanel/epp-bundle
  * Copyright (c) 2017 Lilian Rudenco
@@ -65,7 +67,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-host-check-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <check>
@@ -95,7 +97,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -124,7 +126,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-host-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
    <info>
@@ -153,7 +155,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -190,7 +192,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-host-create-' . $clTRID);
             $from[] = "/<\w+:\w+(?:\s+[^>]*)?>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <create>
@@ -212,7 +214,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -247,7 +249,7 @@ class LtEpp extends Epp
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-host-update-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <update>
@@ -269,7 +271,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -311,7 +313,7 @@ class LtEpp extends Epp
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-host-delete-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
       <command>
         <delete>  
@@ -332,7 +334,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -379,7 +381,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-contact-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <info>
@@ -444,7 +446,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -495,7 +497,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-contact-create-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <create>
@@ -534,7 +536,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -585,7 +587,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-contact-update-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <update>
@@ -622,7 +624,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -664,7 +666,7 @@ class LtEpp extends Epp
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-contact-delete-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
  <command>
    <delete>
@@ -686,7 +688,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -725,7 +727,7 @@ class LtEpp extends Epp
             $from = $to = array();
             $text = '';
             foreach ($params['domains'] as $name) {
-                $text .= '<domain:name>' . $name . '</domain:name>' . "\n";
+                $text .= '<domain:name>' . htmlspecialchars($name) . '</domain:name>' . "\n";
             }
             $from[] = '/{{ names }}/';
             $to[] = $text;
@@ -734,7 +736,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-check-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <check>
@@ -766,7 +768,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -844,7 +846,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <info>
@@ -926,7 +928,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -953,7 +955,7 @@ class LtEpp extends Epp
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-domain-info-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
       <command>
         <info>
@@ -1015,6 +1017,8 @@ class LtEpp extends Epp
                 }
             }
 
+            // Nothing to change: the domain already has these nameservers.
+            $return = array('code' => 1000, 'msg' => 'Nameservers unchanged; nothing sent.');
             if (!empty($add) || !empty($rem)) {
                 $from = $to = array();
                 $addXml = '';
@@ -1053,7 +1057,7 @@ class LtEpp extends Epp
                 $from[] = '/{{ clTRID }}/';
                 $clTRID = str_replace('.', '', round(microtime(1), 3));
                 $to[] = htmlspecialchars($this->prefix . '-domain-updateNS-' . $clTRID);
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
       <command>
         <update>
@@ -1078,7 +1082,7 @@ class LtEpp extends Epp
             }
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1122,7 +1126,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-updateContact-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
  <command>
    <update>
@@ -1147,7 +1151,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1257,7 +1261,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-updateDNSSEC-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
  <command>
    <update>
@@ -1287,7 +1291,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1334,7 +1338,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-transfer-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
               <command>
                 <transfer op="request">
@@ -1365,7 +1369,7 @@ class LtEpp extends Epp
 
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1420,7 +1424,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-create-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <create>
@@ -1455,7 +1459,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1533,7 +1537,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-createDNSSEC-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <create>
@@ -1573,7 +1577,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1632,7 +1636,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-renew-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <info>
@@ -1659,7 +1663,7 @@ class LtEpp extends Epp
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-domain-renew-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <renew>
@@ -1688,7 +1692,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1717,7 +1721,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-domain-delete-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
   <command>
     <delete>
@@ -1739,7 +1743,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1796,7 +1800,7 @@ class LtEpp extends Epp
             $to[] = htmlspecialchars($this->prefix . '-poll-req-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
    <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
      <command>
        <poll op="req"/>
@@ -1833,7 +1837,7 @@ class LtEpp extends Epp
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 

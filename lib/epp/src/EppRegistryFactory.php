@@ -3,9 +3,11 @@
 /*
  * Namingo EPP Client
  *
- * Copyright (c) 2023-2026 Taras Kondratyuk
- * Copyright (c) 2025-2026 Namingo contributors
- * Copyright (c) 2026 Terbora Ltd.
+ * Copyright (c) 2023-2027 Association NAMINGO
+ * Copyright (c) 2025-2027 Namingo contributors
+ *
+ * Originally developed by Taras Kondratyuk,
+ * with contributions from Terbora Ltd.
  *
  * Based in part on xpanel/epp-bundle
  * Copyright (c) 2017 Lilian Rudenco
@@ -19,6 +21,7 @@
 
 namespace Pinga\Tembo;
 
+use Pinga\Tembo\Registries\BeEpp;
 use Pinga\Tembo\Registries\EeEpp;
 use Pinga\Tembo\Registries\EuEpp;
 use Pinga\Tembo\Registries\FiEpp;
@@ -38,8 +41,10 @@ use Pinga\Tembo\Registries\NoEpp;
 use Pinga\Tembo\Registries\PlEpp;
 use Pinga\Tembo\Registries\PtEpp;
 use Pinga\Tembo\Registries\RoEpp;
+use Pinga\Tembo\Registries\RsEpp;
 use Pinga\Tembo\Registries\SeEpp;
 use Pinga\Tembo\Registries\SiEpp;
+use Pinga\Tembo\Registries\SkEpp;
 use Pinga\Tembo\Registries\UaEpp;
 use Pinga\Tembo\Registries\VrsnEpp;
 
@@ -48,6 +53,9 @@ class EppRegistryFactory
     public static function create($registry)
     {
         switch ($registry) {
+            case 'BE':
+                return new BeEpp();
+                break;
             case 'EE':
                 return new EeEpp();
                 break;
@@ -102,11 +110,17 @@ class EppRegistryFactory
             case 'RO':
                 return new RoEpp();
                 break;
+            case 'RS':
+                return new RsEpp();
+                break;
             case 'SE':
                 return new SeEpp();
                 break;
             case 'SI':
                 return new SiEpp();
+                break;
+            case 'SK':
+                return new SkEpp();
                 break;
             case 'UA':
                 return new UaEpp();

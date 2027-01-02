@@ -3,9 +3,11 @@
 /*
  * Namingo EPP Client
  *
- * Copyright (c) 2023-2026 Taras Kondratyuk
- * Copyright (c) 2025-2026 Namingo contributors
- * Copyright (c) 2026 Terbora Ltd.
+ * Copyright (c) 2023-2027 Association NAMINGO
+ * Copyright (c) 2025-2027 Namingo contributors
+ *
+ * Originally developed by Taras Kondratyuk,
+ * with contributions from Terbora Ltd.
  *
  * Based in part on xpanel/epp-bundle
  * Copyright (c) 2017 Lilian Rudenco
@@ -22,6 +24,7 @@ namespace Pinga\Tembo;
 use Pinga\Tembo\Exception\EppException;
 use Pinga\Tembo\Exception\EppNotConnectedException;
 use Pinga\Tembo\Internal\NullLogger;
+use Psr\Log\LoggerInterface;
 
 abstract class Epp implements EppRegistryInterface
 {
@@ -33,6 +36,12 @@ abstract class Epp implements EppRegistryInterface
     protected $requestLogger;
     protected $responseLogger;
     protected bool $loggingEnabled = true;
+
+    /**
+     * Largest response frame accepted, in bytes. A larger length header
+     * means a corrupt or out-of-sync stream.
+     */
+    protected int $maxResponseLength = 16 * 1024 * 1024;
 
     /**
      * Default login objects.
@@ -72,6 +81,7 @@ abstract class Epp implements EppRegistryInterface
      */
     public function connect($params = array())
     {
+        $readTimeout = $this->validatedReadTimeout($params);
         $host = (string)$params['host'];
         $port = (int)$params['port'];
         $timeout = (int)$params['timeout'];
@@ -85,24 +95,63 @@ abstract class Epp implements EppRegistryInterface
             'ssl' => array(
             'verify_peer' => (bool)$params['verify_peer'],
             'verify_peer_name' => (bool)$params['verify_peer_name'],
-            'cafile' => (string)$params['cafile'],
-            'local_cert' => (string)$params['local_cert'],
-            'local_pk' => (string)$params['local_pk'],
-            'passphrase' => (string)$params['passphrase'],
             'allow_self_signed' => (bool)$params['allow_self_signed'],
             'min_tls_version' => $tls
             )
         );
+        // An empty file name is an error to OpenSSL: only pass the files given,
+        // so that servers that need no client certificate can be reached.
+        foreach (['cafile', 'local_cert', 'local_pk', 'passphrase'] as $option) {
+            if ((string)($params[$option] ?? '') !== '') {
+                $opts['ssl'][$option] = (string)$params[$option];
+            }
+        }
         if ($bind) {
             $opts['socket'] = array('bindto' => $bindip);
         }
         $context = stream_context_create($opts);
-        $this->resource = stream_socket_client("tls://{$host}:{$port}", $errno, $errmsg, $timeout, STREAM_CLIENT_CONNECT, $context);
+        $this->disconnect();
+        error_clear_last();
+        $this->resource = @stream_socket_client("tls://{$host}:{$port}", $errno, $errmsg, $timeout, STREAM_CLIENT_CONNECT, $context);
         if (!$this->resource) {
-            throw new EppException("Cannot connect to server '{$host}': {$errmsg}");
+            // TLS failures leave $errmsg empty; the reason is in the PHP warning.
+            $reason = $errmsg !== '' ? $errmsg : (error_get_last()['message'] ?? 'unknown error');
+            $this->resource = null;
+            throw new EppException("Cannot connect to server '{$host}': {$reason}");
         }
+        // Optional: seconds to wait for each response (default_socket_timeout otherwise).
+        $this->applyReadTimeout($readTimeout);
 
         return $this->readResponse();
+    }
+
+    /** Validate before opening a socket; omitted or null keeps the PHP default. */
+    protected function validatedReadTimeout(array $params): ?int
+    {
+        $value = $params['read_timeout'] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if ((!is_int($value) && !is_string($value))
+            || filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+            throw new EppException('read_timeout must be a positive integer in seconds.');
+        }
+        return (int)$value;
+    }
+
+    protected function applyReadTimeout(?int $timeout): void
+    {
+        if ($timeout !== null && !stream_set_timeout($this->resource, $timeout)) {
+            $this->disconnect();
+            throw new EppException('Unable to set read_timeout on the connection.');
+        }
+    }
+
+    /** Discard a broken stream without retrying a potentially executed command. */
+    protected function failTransport(string $message): never
+    {
+        $this->disconnect();
+        throw new EppException($message);
     }
 
     /**
@@ -110,18 +159,52 @@ abstract class Epp implements EppRegistryInterface
      */
     public function readResponse()
     {
-        $hdr = stream_get_contents($this->resource, 4);
+        if (!is_resource($this->resource)) {
+            $this->failTransport('Not connected');
+        }
+        $hdr = @stream_get_contents($this->resource, 4);
         if ($hdr === false) {
-            throw new EppException('Connection appears to have closed.');
+            $timedOut = stream_get_meta_data($this->resource)['timed_out'] ?? false;
+            $this->failTransport($timedOut ? 'Timed out waiting for a response.' : 'Connection appears to have closed.');
         }
         if (strlen($hdr) < 4) {
-            throw new EppException('Failed to read header from the connection.');
+            if (stream_get_meta_data($this->resource)['timed_out'] ?? false) {
+                $this->failTransport('Timed out waiting for a response.');
+            }
+            $this->failTransport('Failed to read header from the connection.');
         }
-        $unpacked = unpack('N', $hdr);
-        $xml = fread($this->resource, ($unpacked[1] - 4));
+        $length = unpack('N', $hdr)[1];
+        if ($length <= 4 || $length > $this->maxResponseLength) {
+            $this->failTransport("Invalid response length {$length}.");
+        }
+        // One fread() returns at most one TLS record (about 8 KB): read until
+        // the whole frame is in, or the next response would start mid-frame.
+        $xml = @stream_get_contents($this->resource, $length - 4);
+        if ($xml === false || strlen($xml) !== $length - 4) {
+            $got = $xml === false ? 0 : strlen($xml);
+            $this->failTransport('Connection closed or timed out after ' . $got . ' of ' . ($length - 4) . ' response bytes.');
+        }
         $xml = preg_replace('/></', ">\n<", $xml);
         $this->_response_log($xml);
         return $xml;
+    }
+
+    /**
+     * Fields describing a failed command: the message and, when the registry
+     * answered with an EPP result code, that code (for example 2303) and its
+     * explanation from <extValue><reason>, if any.
+     */
+    protected function errorFields(\Throwable $e): array
+    {
+        $fields = ['error' => $e->getMessage()];
+        if ((int) $e->getCode() > 0) {
+            $fields['code'] = (int) $e->getCode();
+        }
+        if ($e instanceof EppException && $e->reason !== null) {
+            $fields['reason'] = $e->reason;
+        }
+
+        return $fields;
     }
 
     /**
@@ -129,24 +212,194 @@ abstract class Epp implements EppRegistryInterface
      */
     public function writeRequest($xml)
     {
+        if (!is_resource($this->resource)) {
+            $this->failTransport('Not connected');
+        }
         $this->_request_log($xml);
-        if (fwrite($this->resource, pack('N', (strlen($xml) + 4)) . $xml) === false) {
-            throw new EppException('Error writing to the connection.');
+        $frame = pack('N', (strlen($xml) + 4)) . $xml;
+        for ($written = 0; $written < strlen($frame); $written += $n) {
+            error_clear_last();
+            $n = @fwrite($this->resource, substr($frame, $written));
+            if ($n === false || $n === 0) {
+                $reason = error_get_last()['message'] ?? '';
+                $this->failTransport('Error writing to the connection.' . ($n === false && $reason !== '' ? ' ' . $reason : ''));
+            }
         }
         $responseXml = $this->readResponse();
+        // Collect libxml errors instead of printing a warning per bad answer.
+        $internalErrors = libxml_use_internal_errors(true);
         // Try to load the XML without namespace first
         $r = simplexml_load_string($responseXml);
-        if ($r === false || !isset($r->response)) {
+        if ($r === false || (!isset($r->response) && !isset($r->greeting))) {
             // If loading without namespace fails, try loading with the epp namespace
             $r = simplexml_load_string($responseXml, null, 0, 'epp', true);
         }
+        libxml_clear_errors();
+        libxml_use_internal_errors($internalErrors);
         if ($r === false) {
             throw new EppException('Error parsing the XML response.');
         }
+        if (!isset($r->response->result['code']) && !(isset($r->greeting) && preg_match('/<(?:[\w.-]+:)?hello(?:\s|\/|>)/', $xml))) {
+            throw new EppException('Invalid EPP response: missing result code.');
+        }
         if (isset($r->response->result) && (int)$r->response->result->attributes()->code >= 2000) {
-            throw new EppException((string)$r->response->result->msg);
+            $code = (int)$r->response->result->attributes()->code;
+            $exception = (new EppException((string)$r->response->result->msg, $code))
+                ->withReason(EppException::reasonOf($r->response->result));
+            if (in_array($code, [2500, 2501, 2502], true)) {
+                $this->disconnect();
+            }
+            throw $exception;
         }
         return $r;
+    }
+
+    /**
+     * Fill a request template.
+     *
+     * $from holds '/{{ name }}/' placeholders and clean-up regexes, $to the
+     * matching values. All placeholders are replaced in one pass, so values are
+     * inserted literally: "$1", "\1" or "{{ clTRID }}" in a value stay as they
+     * are (preg_replace() treated them as backreferences and placeholders).
+     * The clean-up regexes then run in order, as before.
+     */
+    protected function fillTemplate(array $from, array $to, string $template): string
+    {
+        $values = [];
+        $patterns = [];
+        $to = array_values($to);
+        foreach (array_values($from) as $i => $pattern) {
+            $value = (string)($to[$i] ?? '');
+            if (preg_match('/^\/\{\{ ([A-Za-z0-9_]+) \}\}\/$/D', $pattern, $m)) {
+                $values['{{ ' . $m[1] . ' }}'] ??= $value;
+            } else {
+                $patterns[$pattern] = $value;
+            }
+        }
+        $xml = strtr($template, $values);
+        foreach ($patterns as $pattern => $value) {
+            $xml = preg_replace($pattern, str_replace(['\\', '$'], ['\\\\', '\\$'], $value), $xml);
+        }
+
+        return $xml;
+    }
+
+    /**
+     * The <rgp:report> of a restore report (RFC 3915), from $params:
+     * preData, postData, delTime, resTime, resReason, statements (two) and
+     * other. Values not given keep the old placeholder text, so existing
+     * callers send the same report; pass real data for a real registry.
+     */
+    protected function rgpReport(array $params): string
+    {
+        $defaults = [
+            'preData' => 'Pre-delete registration data goes here. Both XML and free text are allowed.',
+            'postData' => 'Post-restore registration data goes here. Both XML and free text are allowed.',
+            'delTime' => '2019-10-10T22:00:00.0Z',
+            'resTime' => '2019-10-20T22:00:00.0Z',
+            'resReason' => 'Registrant error.',
+            'statements' => [
+                'This registrar has not restored the Registered Name in order to assume the rights to use or sell the Registered Name for itself or for any third party.',
+                'The information in this report is true to best of this registrars knowledge, and this registrar acknowledges that intentionally supplying false information in this report shall constitute an incurable material breach of the Registry-Registrar Agreement.',
+            ],
+            'other' => 'Supporting information goes here.',
+        ];
+        $value = static function (string $key) use ($params, $defaults) {
+            $v = $params[$key] ?? null;
+            if ($v === null || $v === '') {
+                return $defaults[$key];
+            }
+            if ($key === 'delTime' || $key === 'resTime') {
+                if ($v instanceof \DateTimeInterface) {
+                    $date = \DateTimeImmutable::createFromInterface($v);
+                } else {
+                    if (!is_string($v) || !preg_match('/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/iD', $v)) {
+                        throw new EppException("Invalid restore report date: {$key} must be RFC 3339.");
+                    }
+                    try {
+                        $date = new \DateTimeImmutable($v);
+                    } catch (\Exception $e) {
+                        throw new EppException("Invalid restore report date: {$key} must be RFC 3339.");
+                    }
+                    if (\DateTimeImmutable::getLastErrors() !== false) {
+                        throw new EppException("Invalid restore report date: {$key} must be RFC 3339.");
+                    }
+                }
+                $date = $date->setTimezone(new \DateTimeZone('UTC'));
+                return $date->format($date->format('u') === '000000' ? 'Y-m-d\TH:i:s\Z' : 'Y-m-d\TH:i:s.u\Z');
+            }
+            return $v;
+        };
+        $statements = array_values((array)$value('statements'));
+        if (count($statements) !== 2 || count(array_filter($statements, static fn ($v) => is_string($v) && trim($v) !== '')) !== 2) {
+            throw new EppException('A restore report needs exactly two statements.');
+        }
+        $report = '<rgp:report>';
+        foreach (['preData', 'postData', 'delTime', 'resTime', 'resReason'] as $key) {
+            $report .= "<rgp:{$key}>" . htmlspecialchars((string)$value($key)) . "</rgp:{$key}>";
+        }
+        foreach ($statements as $statement) {
+            $report .= '<rgp:statement>' . htmlspecialchars((string)$statement) . '</rgp:statement>';
+        }
+        if (($params['other'] ?? null) !== false) { // false leaves <rgp:other> out
+            $report .= '<rgp:other>' . htmlspecialchars((string)$value('other')) . '</rgp:other>';
+        }
+
+        return $report . '</rgp:report>';
+    }
+
+    /**
+     * Insert optional raw EPP extension elements.
+     */
+    protected function insertExtensions(string $xml, array $extensions = []): string
+    {
+        if (empty($extensions)) {
+            return $xml;
+        }
+
+        $content = implode("\n", $extensions);
+
+        if (str_contains($xml, '</extension>')) {
+            return str_replace('</extension>', $content . "\n</extension>", $xml);
+        }
+
+        return str_replace('<clTRID>', "<extension>\n{$content}\n</extension>\n<clTRID>", $xml);
+    }
+
+    private static function feeNamespace($version): string
+    {
+        return match ($version) {
+            '1.0' => 'urn:ietf:params:xml:ns:epp:fee-1.0',
+            '0.9' => 'urn:ietf:params:xml:ns:fee-0.9',
+            default => throw new EppException('Unsupported fee version.'),
+        };
+    }
+
+    private function acknowledgeFee(string $xml, array $params, string $command): string
+    {
+        if (!array_key_exists('feeAmount', $params)) {
+            return $xml;
+        }
+        if ($command === 'transfer' && $params['op'] !== 'request') {
+            throw new EppException('Only transfer requests can acknowledge fees.');
+        }
+        $ns = self::feeNamespace($params['feeVersion'] ?? '0.9');
+        $currency = $params['currency'] ?? null;
+        if (!is_string($currency) || !preg_match('/^[A-Z]{3}$/D', $currency)) {
+            throw new EppException('A three-letter fee currency is required.');
+        }
+        $amounts = is_array($params['feeAmount']) ? $params['feeAmount'] : [$params['feeAmount']];
+        if (!$amounts || !array_is_list($amounts)) {
+            throw new EppException('Expected one or more fee amounts.');
+        }
+        $fee = "<fee:$command xmlns:fee=\"$ns\"><fee:currency>$currency</fee:currency>";
+        foreach ($amounts as $amount) {
+            if (!is_string($amount) || !preg_match('/^[0-9]+(?:[.][0-9]+)?$/D', $amount)) {
+                throw new EppException('Fee amounts must be non-negative decimal strings.');
+            }
+            $fee .= "<fee:fee>$amount</fee:fee>";
+        }
+        return $this->insertExtensions($xml, [$fee . "</fee:$command>"]);
     }
 
     /**
@@ -154,10 +407,12 @@ abstract class Epp implements EppRegistryInterface
      */
     public function disconnect()
     {
-        if (!fclose($this->resource)) {
-            throw new EppException('Error closing the connection.');
-        }
+        $resource = $this->resource;
         $this->resource = null;
+        $this->isLoggedIn = false;
+        if (is_resource($resource)) {
+            fclose($resource);
+        }
     }
 
     /**
@@ -266,7 +521,7 @@ abstract class Epp implements EppRegistryInterface
             ];
         } catch (\Exception $e) {
             $return = [
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             ];
         }
 
@@ -437,7 +692,7 @@ abstract class Epp implements EppRegistryInterface
             ];
         } catch (\Exception $e) {
             $return = [
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             ];
         }
 
@@ -473,7 +728,7 @@ abstract class Epp implements EppRegistryInterface
             return $r->asXML();
         } catch (\Exception $e) {
             return [
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             ];
         }
     }
@@ -500,7 +755,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-host-check-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -535,7 +790,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -564,7 +819,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-host-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -613,7 +868,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -646,7 +901,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-host-create-' . $clTRID);
             $from[] = "/<\w+:\w+(?:\s+[^>]*)?>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -674,7 +929,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -735,7 +990,7 @@ abstract class Epp implements EppRegistryInterface
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-host-update-' . $clTRID);
 
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -761,7 +1016,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -806,7 +1061,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[]   = '';
 
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
           xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -833,7 +1088,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -860,7 +1115,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-host-delete-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -884,7 +1139,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -917,7 +1172,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-contact-check-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -953,7 +1208,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -985,7 +1240,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-contact-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1062,7 +1317,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1118,7 +1373,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-contact-create-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1164,7 +1419,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1218,7 +1473,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-contact-update-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1259,7 +1514,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1290,7 +1545,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-contact-updateAuthinfo-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1319,7 +1574,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1364,7 +1619,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[]   = '';
 
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
           xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1391,7 +1646,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1418,7 +1673,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-contact-delete-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0
@@ -1443,7 +1698,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1501,7 +1756,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
             if ($xmltype === 'req') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1519,7 +1774,7 @@ abstract class Epp implements EppRegistryInterface
               </command>
             </epp>');
             } else if ($xmltype === 'apr') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1534,7 +1789,7 @@ abstract class Epp implements EppRegistryInterface
               </command>
             </epp>');
             } else if ($xmltype === 'oth') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1576,7 +1831,7 @@ abstract class Epp implements EppRegistryInterface
 
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1600,7 +1855,7 @@ abstract class Epp implements EppRegistryInterface
             $from = $to = array();
             $text = '';
             foreach ($params['domains'] as $name) {
-                $text .= '<domain:name>' . $name . '</domain:name>' . "\n";
+                $text .= '<domain:name>' . htmlspecialchars($name) . '</domain:name>' . "\n";
             }
             $from[] = '/{{ names }}/';
             $to[] = $text;
@@ -1609,7 +1864,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-check-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1645,7 +1900,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1674,7 +1929,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-checkClaims-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1713,7 +1968,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1744,9 +1999,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = '/{{ years }}/';
             $to[] = htmlspecialchars($params['years']);
 
-            $feeNs = ($params['feeVersion'] ?? '0.9') === '1.0'
-                ? 'urn:ietf:params:xml:ns:epp:fee-1.0'
-                : 'urn:ietf:params:xml:ns:fee-0.9';
+            $feeNs = self::feeNamespace($params['feeVersion'] ?? '0.9');
 
             if ($feeNs === 'urn:ietf:params:xml:ns:epp:fee-1.0') {
                 // RFC 8748 / fee-1.0
@@ -1777,7 +2030,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-checkFee-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -1809,7 +2062,7 @@ abstract class Epp implements EppRegistryInterface
                 $i++;
             }
 
-            $feeAmount = null;
+            $feeAmounts = [];
             $currency  = null;
             $feeClass  = null;
 
@@ -1826,7 +2079,7 @@ abstract class Epp implements EppRegistryInterface
                         $attr = $cmd->attributes();
                         if (!isset($attr['name']) || (string)$attr['name'] !== $params['command']) continue;
 
-                        $feeAmount = (string)($cmd->fee ?? '');
+                        $feeAmounts = array_map('strval', iterator_to_array($cmd->fee, false));
                         break 2;
                     }
                 }
@@ -1836,7 +2089,7 @@ abstract class Epp implements EppRegistryInterface
                 foreach ($feeExt->chkData->cd as $cd) {
                     if ((string)$cd->objID !== $params['domainname']) continue;
 
-                    $feeAmount = (string)($cd->fee ?? '');
+                    $feeAmounts = array_map('strval', iterator_to_array($cd->fee, false));
                     $currency  = (string)($cd->currency ?? '');
                     $feeClass  = (string)($cd->class ?? '');
                     break;
@@ -1847,13 +2100,14 @@ abstract class Epp implements EppRegistryInterface
                 'code' => $code,
                 'msg' => $msg,
                 'domains' => $domains,
-                'feeAmount' => $feeAmount,
+                'feeAmount' => $feeAmounts[0] ?? null,
+                'feeAmounts' => $feeAmounts,
                 'currency' => $currency,
                 'feeClass' => $feeClass
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -1885,7 +2139,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-info-' . $microtime);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2001,11 +2255,60 @@ abstract class Epp implements EppRegistryInterface
             }
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
         return $return;
+    }
+
+    /**
+     * Read the desired host-object delegation once, using the same keys for
+     * validation and serialization. Empty delegation requires an explicit opt-in.
+     */
+    protected function requestedHostNameservers(array $params): array
+    {
+        $nameservers = [];
+        $hasNumberedKeys = false;
+        foreach ($params as $key => $value) {
+            if (!preg_match('/^ns\d+$/iD', (string)$key)) {
+                continue;
+            }
+            $hasNumberedKeys = true;
+            if ($value === null || $value === false || $value === '') {
+                continue;
+            }
+            if (!is_string($value) || trim($value) === '') {
+                throw new EppException('Nameservers must be nonempty strings.');
+            }
+            $nameservers[] = $value;
+        }
+
+        if (($params['removeAllNameservers'] ?? false) === true) {
+            if ($nameservers !== [] || !empty($params['nss'])) {
+                throw new EppException('removeAllNameservers cannot be combined with a nonempty nameserver list.');
+            }
+            return [];
+        }
+        // Some clients use the same flat host-object list as domainCreate.
+        // Never reinterpret hostAttr records or fall back from blank nsN fields.
+        if (!$hasNumberedKeys && isset($params['nss'])) {
+            $hosts = $params['nss'];
+            if (!is_array($hosts) || !array_is_list($hosts)) {
+                throw new EppException('Expected a list of host-object names in nss.');
+            }
+            foreach ($hosts as $host) {
+                if (!is_string($host) || trim($host) === '' || $host !== trim($host)) {
+                    throw new EppException('Expected a list of nonempty host-object names in nss.');
+                }
+                $nameservers[] = $host;
+            }
+        }
+        if ($nameservers === []) {
+            throw new EppException('No nameservers given: pass ns1, ns2, ... or a flat nss list, or explicitly set removeAllNameservers to true.');
+        }
+
+        return array_values(array_unique($nameservers));
     }
 
     /**
@@ -2023,12 +2326,13 @@ abstract class Epp implements EppRegistryInterface
         $return = array();
         try {
             $from = $to = array();
+            $nameservers = $this->requestedHostNameservers($params);
             $from[] = '/{{ name }}/';
             $to[] = htmlspecialchars($params['domainname']);
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-domain-info-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2045,12 +2349,15 @@ abstract class Epp implements EppRegistryInterface
     </epp>');
             $r = $this->writeRequest($xml);
             $r = $r->response->resData->children('urn:ietf:params:xml:ns:domain-1.0')->infData;
+            if (!isset($r->name) || isset($r->ns->hostAttr)) {
+                throw new EppException('Cannot determine the current host-object delegation.');
+            }
 
             $add = $rem = array();
             $i = 0;
 
             if (isset($r->ns->hostObj)) {
-                foreach ($r->ns->hostObj as $ns) {
+                foreach ($r->ns->hostObj ?? [] as $ns) {
                     $i++;
                     $ns = (string)$ns;
                     if (!$ns) {
@@ -2061,34 +2368,28 @@ abstract class Epp implements EppRegistryInterface
                 }
             }
 
-            foreach ($params as $k => $v) {
-                if (!$v) {
-                    continue;
-                }
-
-                if (!preg_match("/^ns\d$/i", $k)) {
-                    continue;
-                }
-
-                if ($k0 = array_search($v, $rem)) {
+            foreach ($nameservers as $v) {
+                if (($k0 = array_search($v, $rem, true)) !== false) {
                     unset($rem[$k0]);
                 } else {
-                    $add[$k] = $v;
+                    $add[] = $v;
                 }
             }
 
+            // Nothing to change: the domain already has these nameservers.
+            $return = array('code' => 1000, 'msg' => 'Nameservers unchanged; nothing sent.');
             if (!empty($add) || !empty($rem)) {
                 $from = $to = array();
                 $text = '';
                 foreach ($add as $k => $v) {
-                    $text.= '<domain:hostObj>' . $v . '</domain:hostObj>' . "\n";
+                    $text.= '<domain:hostObj>' . htmlspecialchars($v, ENT_QUOTES | ENT_XML1, 'UTF-8') . '</domain:hostObj>' . "\n";
                 }
 
                 $from[] = '/{{ add }}/';
                 $to[] = (empty($text) ? '' : "<domain:add><domain:ns>\n{$text}</domain:ns></domain:add>\n");
                 $text = '';
                 foreach ($rem as $k => $v) {
-                    $text.= '<domain:hostObj>' . $v . '</domain:hostObj>' . "\n";
+                    $text.= '<domain:hostObj>' . htmlspecialchars($v, ENT_QUOTES | ENT_XML1, 'UTF-8') . '</domain:hostObj>' . "\n";
                 }
 
                 $from[] = '/{{ rem }}/';
@@ -2098,7 +2399,7 @@ abstract class Epp implements EppRegistryInterface
                 $from[] = '/{{ clTRID }}/';
                 $clTRID = str_replace('.', '', round(microtime(1), 3));
                 $to[] = htmlspecialchars($this->prefix . '-domain-updateNS-' . $clTRID);
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
     <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2126,7 +2427,7 @@ abstract class Epp implements EppRegistryInterface
             }
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2170,7 +2471,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-updateContact-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2198,7 +2499,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2238,7 +2539,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-updateStatus-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2265,7 +2566,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2296,7 +2597,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-updateAuthinfo-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2326,7 +2627,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2406,7 +2707,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-updateDNSSEC-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
       xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2440,7 +2741,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2500,7 +2801,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
             if ($xmltype === 'req') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2519,7 +2820,7 @@ abstract class Epp implements EppRegistryInterface
               </command>
             </epp>');
             } else if ($xmltype === 'apr') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2534,7 +2835,7 @@ abstract class Epp implements EppRegistryInterface
               </command>
             </epp>');
             } else if ($xmltype === 'oth') {
-                $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+                $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2550,6 +2851,7 @@ abstract class Epp implements EppRegistryInterface
             </epp>');
             }
             
+            $xml = $this->acknowledgeFee($xml, $params, 'transfer');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -2576,7 +2878,7 @@ abstract class Epp implements EppRegistryInterface
 
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2645,7 +2947,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-create-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2668,7 +2970,8 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
-            $r = $this->writeRequest($xml);
+            $xml = $this->acknowledgeFee($xml, $params, 'create');
+            $r = $this->writeRequest($this->insertExtensions($xml, $params['extensions'] ?? []));
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
             $r = $r->response->resData->children('urn:ietf:params:xml:ns:domain-1.0')->creData;
@@ -2685,7 +2988,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2777,7 +3080,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-createDNSSEC-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2805,6 +3108,7 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
+            $xml = $this->acknowledgeFee($xml, $params, 'create');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -2822,7 +3126,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2897,7 +3201,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-createClaims-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -2930,6 +3234,7 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
+            $xml = $this->acknowledgeFee($xml, $params, 'create');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -2947,7 +3252,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -2994,7 +3299,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-createSunrise-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -3019,6 +3324,7 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
+            $xml = $this->acknowledgeFee($xml, $params, 'create');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -3036,7 +3342,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3065,7 +3371,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-renew-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -3095,7 +3401,7 @@ abstract class Epp implements EppRegistryInterface
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-domain-renew-' . $clTRID);
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -3111,6 +3417,7 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
+            $xml = $this->acknowledgeFee($xml, $params, 'renew');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -3126,7 +3433,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3155,7 +3462,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-delete-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -3179,7 +3486,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3208,7 +3515,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-domain-restore-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0 epp-1.0.xsd">
@@ -3227,6 +3534,7 @@ abstract class Epp implements EppRegistryInterface
     <clTRID>{{ clTRID }}</clTRID>
   </command>
 </epp>');
+            $xml = $this->acknowledgeFee($xml, $params, 'update');
             $r = $this->writeRequest($xml);
             $code = (int)$r->response->result->attributes()->code;
             $msg = (string)$r->response->result->msg;
@@ -3237,7 +3545,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3261,12 +3569,14 @@ abstract class Epp implements EppRegistryInterface
             $from = $to = array();
             $from[] = '/{{ name }}/';
             $to[] = htmlspecialchars($params['domainname']);
+            $from[] = '/{{ report }}/';
+            $to[] = $this->rgpReport($params);
             $from[] = '/{{ clTRID }}/';
             $clTRID = str_replace('.', '', round(microtime(1), 3));
             $to[] = htmlspecialchars($this->prefix . '-domain-report-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
    <epp xmlns="urn:ietf:params:xml:ns:epp-1.0"
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="urn:ietf:params:xml:ns:epp-1.0
@@ -3286,27 +3596,7 @@ abstract class Epp implements EppRegistryInterface
           xsi:schemaLocation="urn:ietf:params:xml:ns:rgp-1.0
           rgp-1.0.xsd">
            <rgp:restore op="report">
-             <rgp:report>
-               <rgp:preData>Pre-delete registration data goes here.
-               Both XML and free text are allowed.</rgp:preData>
-               <rgp:postData>Post-restore registration data goes here.
-               Both XML and free text are allowed.</rgp:postData>
-               <rgp:delTime>2019-10-10T22:00:00.0Z</rgp:delTime>
-               <rgp:resTime>2019-10-20T22:00:00.0Z</rgp:resTime>
-               <rgp:resReason>Registrant error.</rgp:resReason>
-               <rgp:statement>This registrar has not restored the
-               Registered Name in order to assume the rights to use
-               or sell the Registered Name for itself or for any
-               third party.</rgp:statement>
-               <rgp:statement>The information in this report is
-               true to best of this registrars knowledge, and this
-               registrar acknowledges that intentionally supplying
-               false information in this report shall constitute an
-               incurable material breach of the
-               Registry-Registrar Agreement.</rgp:statement>
-               <rgp:other>Supporting information goes
-               here.</rgp:other>
-             </rgp:report>
+             {{ report }}
            </rgp:restore>
          </rgp:update>
        </extension>
@@ -3323,11 +3613,57 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
         return $return;
+    }
+
+    /** EPP Balance 0.4. Keep amounts as decimal strings. */
+    public function balanceInfo()
+    {
+        if (!$this->isLoggedIn) {
+            return ['code' => 2002, 'msg' => 'Command use error'];
+        }
+
+        $ns = 'urn:ietf:params:xml:ns:epp:balance-0.4';
+        $clTRID = htmlspecialchars($this->prefix . '-balance-info-' . str_replace('.', '', (string)microtime(true)), ENT_XML1, 'UTF-8');
+        $xml = '<?xml version="1.0" encoding="UTF-8"?>'
+            . '<epp xmlns="urn:ietf:params:xml:ns:epp-1.0"><command><info>'
+            . '<balance:info xmlns:balance="' . $ns . '"/>'
+            . '</info><clTRID>' . $clTRID . '</clTRID></command></epp>';
+
+        try {
+            $r = $this->writeRequest($xml)->response;
+            $data = $r->resData->children($ns)->infData ?? null;
+            if (!isset($data->balance)) {
+                throw new EppException('Missing balance information.');
+            }
+
+            $balances = [];
+            foreach ($data->balance as $account) {
+                $row = [];
+                if (isset($account->attributes()->name)) {
+                    $row['name'] = (string)$account->attributes()->name;
+                }
+                foreach (['currency', 'balanceAvailable', 'creditLine', 'cashBalance'] as $field) {
+                    $row[$field] = trim((string)$account->$field);
+                    if ($row[$field] === '') {
+                        throw new EppException("Missing balance field: $field.");
+                    }
+                }
+                $row['balance'] = $row['cashBalance'];
+                $row['executionLimit'] = isset($account->executionLimit) ? trim((string)$account->executionLimit) : null;
+                $row['notificationThreshold'] = isset($account->notificationThreshold) ? trim((string)$account->notificationThreshold) : null;
+                $balances[] = $row;
+            }
+
+            $result = ['code' => (int)$r->result['code'], 'msg' => (string)$r->result->msg];
+            return $result + (count($balances) === 1 ? $balances[0] : ['balances' => $balances]);
+        } catch (\Exception $e) {
+            return $this->errorFields($e);
+        }
     }
 
     /**
@@ -3350,7 +3686,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-poll-req-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
    <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
      <command>
        <poll op="req"/>
@@ -3375,7 +3711,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3404,7 +3740,7 @@ abstract class Epp implements EppRegistryInterface
             $to[] = htmlspecialchars($this->prefix . '-poll-ack-' . $clTRID);
             $from[] = "/<\w+:\w+>\s*<\/\w+:\w+>\s+/ims";
             $to[] = '';
-            $xml = preg_replace($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            $xml = $this->fillTemplate($from, $to, '<?xml version="1.0" encoding="UTF-8" standalone="no"?>
    <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
      <command>
        <poll op="ack" msgID="{{ message }}"/>
@@ -3421,7 +3757,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3453,7 +3789,7 @@ abstract class Epp implements EppRegistryInterface
             );
         } catch (\Exception $e) {
             $return = array(
-                'error' => $e->getMessage()
+                ...$this->errorFields($e)
             );
         }
 
@@ -3477,7 +3813,10 @@ abstract class Epp implements EppRegistryInterface
             return;
         }
 
-        $content = $this->maskSensitiveXml((string) $content);
+        // This runs before writeRequest() parses or sanitises extended errors.
+        $content = str_contains((string)$content, 'extValue')
+            ? '[EPP response with extended details withheld]'
+            : $this->maskSensitiveXml((string)$content);
 
         $this->responseLogger->info($content);
         $this->commonLogger->info($content);
