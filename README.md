@@ -231,3 +231,5 @@ If you find WHMCS EPP Registrar useful, consider donating:
 ## Licensing
 
 WHMCS EPP Registrar is licensed under the MIT License.
+
+Copyright is held by Association NAMINGO and the respective Namingo contributors.
